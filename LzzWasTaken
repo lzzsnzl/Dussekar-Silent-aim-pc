@@ -1,0 +1,137 @@
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(env.__DUSEKKAR_AIM_UNLOAD) == "function" then pcall(env.__DUSEKKAR_AIM_UNLOAD) end
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Stats = game:GetService("Stats")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then return end
+local RANGE, MIN_LEAD, MAX_LEAD = 75, 0.03, 0.14
+local TARGET_FOLDERS = { "Killers", "Survivors" }
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.RespectCanCollide = true
+rayParams.IgnoreWater = true
+local runtimeActive, unloaded = false, false
+local lastFilterRef, remoteFn, origInvoke = nil, nil, nil
+local function isValidDusekkarMatch()
+local char = LocalPlayer.Character
+if not char then return false end
+local pf = Workspace:FindFirstChild("Players")
+local survivors = pf and pf:FindFirstChild("Survivors")
+if not survivors or char.Parent ~= survivors then return false end
+local hum = char:FindFirstChildOfClass("Humanoid")
+if not (hum and hum.Health > 0) then return false end
+local map = Workspace:FindFirstChild("Map")
+local ingame = map and map:FindFirstChild("Ingame")
+if not (ingame and ingame:FindFirstChild("Map")) then return false end
+local name = char.Name:lower()
+local disp = tostring(char:GetAttribute("ActorDisplayName") or char:GetAttribute("CharacterName") or ""):lower()
+return name == "dusekkar" or disp == "dusekkar"
+end
+local function hasLineOfSight(fromPos, toPos)
+local ref = Workspace:FindFirstChild("Players") or LocalPlayer.Character
+if ref and ref ~= lastFilterRef then
+lastFilterRef = ref
+rayParams.FilterDescendantsInstances = { ref }
+end
+local diff = toPos - fromPos
+if diff.Magnitude < 1 then return true end
+return Workspace:Raycast(fromPos, diff, rayParams) == nil
+end
+local function getPingSeconds()
+local ok, val = pcall(function()
+return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+end)
+return (ok and type(val) == "number" and val > 0) and (val / 1000) or 0.08
+end
+local function getClosestToMousePos()
+local char = LocalPlayer.Character
+local myRoot = char and (char.PrimaryPart or char:FindFirstChild("HumanoidRootPart"))
+local cam = Workspace.CurrentCamera
+if not (myRoot and cam) then return nil end
+local pf = Workspace:FindFirstChild("Players")
+if not pf then return nil end
+local myPos = myRoot.Position
+local mousePos = UserInputService:GetMouseLocation()
+local bestRoot, bestScore = nil, math.huge
+for _, folderName in ipairs(TARGET_FOLDERS) do
+local folder = pf:FindFirstChild(folderName)
+if folder then
+for _, model in ipairs(folder:GetChildren()) do
+if model:IsA("Model") and model ~= char then
+local root = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
+local hum = model:FindFirstChildOfClass("Humanoid")
+if root and hum and hum.Health > 0 then
+local dist = (root.Position - myPos).Magnitude
+if dist <= RANGE and dist > 0.5 then
+local screenPos, onScreen = cam:WorldToViewportPoint(root.Position)
+if onScreen and screenPos.Z > 0 then
+local mouseDist = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
+local vis = hasLineOfSight(myPos + Vector3.new(0, 1.5, 0), root.Position + Vector3.new(0, 1.2, 0))
+local score = mouseDist + (vis and 0 or 250)
+if score < bestScore then
+bestRoot, bestScore = root, score
+end
+end
+end
+end
+end
+end
+end
+end
+if not bestRoot then return nil end
+local lead = math.clamp(getPingSeconds() * 0.65, MIN_LEAD, MAX_LEAD)
+local vel = bestRoot.AssemblyLinearVelocity
+return bestRoot.Position + Vector3.new(vel.X * lead, math.clamp(vel.Y * lead * 0.35, -1.2, 1.2), vel.Z * lead)
+end
+local function hookRemote()
+if remoteFn then return end
+local ok, rf = pcall(function()
+return ReplicatedStorage.Modules.Network.Network:WaitForChild("RemoteFunction", 5)
+end)
+if not (ok and rf and rf:IsA("RemoteFunction")) then return end
+remoteFn = rf
+local okCb, cur = pcall(function()
+return typeof(getcallbackvalue) == "function" and getcallbackvalue(rf, "OnClientInvoke") or rf.OnClientInvoke
+end)
+origInvoke = okCb and cur or nil
+rf.OnClientInvoke = function(request, ...)
+if not unloaded and runtimeActive and request == "GetMousePosition" then
+local aimPos = getClosestToMousePos()
+if aimPos then return aimPos end
+end
+if origInvoke then
+return origInvoke(request, ...)
+end
+end
+end
+local function stopRuntime()
+runtimeActive = false
+end
+local function startRuntime()
+if runtimeActive or unloaded then return end
+runtimeActive = true
+hookRemote()
+end
+task.spawn(function()
+while not unloaded do
+if isValidDusekkarMatch() then
+if not runtimeActive then startRuntime() end
+else
+if runtimeActive then stopRuntime() end
+end
+task.wait(0.4)
+end
+end)
+env.__DUSEKKAR_AIM_UNLOAD = function()
+if unloaded then return end
+unloaded = true
+stopRuntime()
+if remoteFn and origInvoke then
+pcall(function() remoteFn.OnClientInvoke = origInvoke end)
+end
+remoteFn, origInvoke = nil, nil
+env.__DUSEKKAR_AIM_UNLOAD = nil
+end
