@@ -7,14 +7,18 @@ local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 local LocalPlayer = Players.LocalPlayer
 if not LocalPlayer then return end
-local RANGE, MIN_LEAD, MAX_LEAD = 75, 0.03, 0.14
+local RANGE = 75
+local MAX_MOUSE_DIST = 320
+local MIN_LEAD, MAX_LEAD = 0.03, 0.14
 local TARGET_FOLDERS = { "Killers", "Survivors" }
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
 rayParams.RespectCanCollide = true
 rayParams.IgnoreWater = true
 local runtimeActive, unloaded = false, false
-local lastFilterRef, remoteFn, origInvoke = nil, nil, nil
+local lastFilterRef, remoteFn, origInvoke, hookedWithHookFn = nil, nil, nil, false
+local spawnProtectUntil = 0
+local animConn = nil
 local function isValidDusekkarMatch()
 local char = LocalPlayer.Character
 if not char then return false end
@@ -69,10 +73,12 @@ if dist <= RANGE and dist > 0.5 then
 local screenPos, onScreen = cam:WorldToViewportPoint(root.Position)
 if onScreen and screenPos.Z > 0 then
 local mouseDist = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
+if mouseDist <= MAX_MOUSE_DIST then
 local vis = hasLineOfSight(myPos + Vector3.new(0, 1.5, 0), root.Position + Vector3.new(0, 1.2, 0))
-local score = mouseDist + (vis and 0 or 250)
+local score = mouseDist + (vis and 0 or 200)
 if score < bestScore then
 bestRoot, bestScore = root, score
+end
 end
 end
 end
@@ -86,6 +92,24 @@ local lead = math.clamp(getPingSeconds() * 0.65, MIN_LEAD, MAX_LEAD)
 local vel = bestRoot.AssemblyLinearVelocity
 return bestRoot.Position + Vector3.new(vel.X * lead, math.clamp(vel.Y * lead * 0.35, -1.2, 1.2), vel.Z * lead)
 end
+local function bindAnimator()
+if animConn then
+pcall(function() animConn:Disconnect() end)
+animConn = nil
+end
+local char = LocalPlayer.Character
+local hum = char and char:FindFirstChildOfClass("Humanoid")
+local animator = hum and (hum:FindFirstChildOfClass("Animator") or hum)
+if not animator then return end
+animConn = animator.AnimationPlayed:Connect(function(track)
+if not (runtimeActive and track) then return end
+local n = (track.Name or ""):lower()
+local an = (track.Animation and track.Animation.Name or ""):lower()
+if n:find("protect", 1, true) or n:find("shield", 1, true) or an:find("protect", 1, true) or an:find("shield", 1, true) then
+spawnProtectUntil = os.clock() + 1.5
+end
+end)
+end
 local function hookRemote()
 if remoteFn then return end
 local ok, rf = pcall(function()
@@ -93,27 +117,49 @@ return ReplicatedStorage.Modules.Network.Network:WaitForChild("RemoteFunction", 
 end)
 if not (ok and rf and rf:IsA("RemoteFunction")) then return end
 remoteFn = rf
-local okCb, cur = pcall(function()
-return typeof(getcallbackvalue) == "function" and getcallbackvalue(rf, "OnClientInvoke") or rf.OnClientInvoke
-end)
-origInvoke = okCb and cur or nil
-rf.OnClientInvoke = function(request, ...)
-if not unloaded and runtimeActive and request == "GetMousePosition" then
+local cur = nil
+if typeof(getcallbackvalue) == "function" then
+local okCb, res = pcall(getcallbackvalue, rf, "OnClientInvoke")
+if okCb and type(res) == "function" then
+cur = res
+end
+end
+if not cur then
+remoteFn = nil
+return
+end
+if typeof(hookfunction) == "function" then
+hookedWithHookFn = true
+origInvoke = hookfunction(cur, function(request, ...)
+if not unloaded and runtimeActive and request == "GetMousePosition" and os.clock() >= spawnProtectUntil then
 local aimPos = getClosestToMousePos()
 if aimPos then return aimPos end
 end
-if origInvoke then
+return origInvoke(request, ...)
+end)
+else
+origInvoke = cur
+rf.OnClientInvoke = function(request, ...)
+if not unloaded and runtimeActive and request == "GetMousePosition" and os.clock() >= spawnProtectUntil then
+local aimPos = getClosestToMousePos()
+if aimPos then return aimPos end
+end
 return origInvoke(request, ...)
 end
 end
 end
 local function stopRuntime()
 runtimeActive = false
+if animConn then
+pcall(function() animConn:Disconnect() end)
+animConn = nil
+end
 end
 local function startRuntime()
 if runtimeActive or unloaded then return end
 runtimeActive = true
 hookRemote()
+bindAnimator()
 end
 task.spawn(function()
 while not unloaded do
@@ -129,7 +175,7 @@ env.__DUSEKKAR_AIM_UNLOAD = function()
 if unloaded then return end
 unloaded = true
 stopRuntime()
-if remoteFn and origInvoke then
+if remoteFn and origInvoke and not hookedWithHookFn then
 pcall(function() remoteFn.OnClientInvoke = origInvoke end)
 end
 remoteFn, origInvoke = nil, nil
