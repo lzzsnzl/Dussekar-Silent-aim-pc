@@ -12,7 +12,8 @@ if not LocalPlayer then return end
 
 local BEAM_RANGE = 75
 local PROTECT_RANGE = 95
-local MAX_MOUSE_DIST = 320
+local MAX_BEAM_MOUSE_DIST = 320
+local PROTECT_ASSIST_SCALE = 0.35
 local MIN_LEAD, MAX_LEAD = 0.03, 0.14
 local TARGET_FOLDERS = { "Killers", "Survivors" }
 local PROTECT_ANIMS = { ["92305864294317"] = true, ["81098493643721"] = true }
@@ -23,7 +24,7 @@ rayParams.RespectCanCollide = true
 rayParams.IgnoreWater = true
 
 local runtimeActive, unloaded = false, false
-local lastFilterRef, remoteFn, origInvoke, hookedWithHookFn = nil, nil, nil, false
+local lastFilterRef, remoteFn, origInvoke = nil, nil, nil
 local spawnProtectUntil = 0
 local animConn = nil
 local getTargetReq = LocalPlayer.Name .. "DusekkarGet"
@@ -87,7 +88,7 @@ local function getClosestTarget(folders, maxRange, maxMouseDist)
 								local mouseDist = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
 								if mouseDist <= maxMouseDist then
 									local vis = hasLineOfSight(myPos + Vector3.new(0, 1.5, 0), root.Position + Vector3.new(0, 1.2, 0))
-									local score = mouseDist + (vis and 0 or 200)
+									local score = mouseDist + (vis and 0 or 250)
 									if score < bestScore then
 										bestModel, bestRoot, bestScore = model, root, score
 									end
@@ -103,7 +104,7 @@ local function getClosestTarget(folders, maxRange, maxMouseDist)
 end
 
 local function getClosestToMousePos()
-	local _, bestRoot = getClosestTarget(TARGET_FOLDERS, BEAM_RANGE, MAX_MOUSE_DIST)
+	local _, bestRoot = getClosestTarget(TARGET_FOLDERS, BEAM_RANGE, MAX_BEAM_MOUSE_DIST)
 	if not bestRoot then return nil end
 	local lead = math.clamp(getPingSeconds() * 0.65, MIN_LEAD, MAX_LEAD)
 	local vel = bestRoot.AssemblyLinearVelocity
@@ -111,7 +112,10 @@ local function getClosestToMousePos()
 end
 
 local function getBestProtectSurvivor()
-	local model = getClosestTarget({ "Survivors" }, PROTECT_RANGE, MAX_MOUSE_DIST)
+	local cam = Workspace.CurrentCamera
+	if not cam then return nil end
+	local assistRadius = math.max(cam.ViewportSize.Y * PROTECT_ASSIST_SCALE, 320)
+	local model = getClosestTarget({ "Survivors" }, PROTECT_RANGE, assistRadius)
 	return model
 end
 
@@ -142,59 +146,53 @@ end
 local function findRemoteFunction()
 	local ok, rf = pcall(function()
 		local netFolder = ReplicatedStorage:WaitForChild("Modules", 5):WaitForChild("Network", 5)
-		local found = netFolder:FindFirstChild("RemoteFunction")
-		if found and found:IsA("RemoteFunction") then return found end
 		local netMod = netFolder:FindFirstChild("Network")
 		if netMod then
-			found = netMod:FindFirstChild("RemoteFunction")
+			local found = netMod:FindFirstChild("RemoteFunction")
 			if found and found:IsA("RemoteFunction") then return found end
 		end
-		return netFolder:WaitForChild("RemoteFunction", 5)
+		local direct = netFolder:FindFirstChild("RemoteFunction")
+		if direct and direct:IsA("RemoteFunction") then return direct end
+		return netFolder:WaitForChild("Network", 5):WaitForChild("RemoteFunction", 5)
 	end)
 	return (ok and rf and rf:IsA("RemoteFunction")) and rf or nil
 end
 
-local function handleInvoke(orig, request, ...)
+local function invokeHandler(request, ...)
 	if not unloaded and runtimeActive then
-		if request == getTargetReq then
-			local target = orig(request, ...)
-			if target then return target end
-			return getBestProtectSurvivor()
+		if request == getTargetReq or (type(request) == "string" and request:sub(-11) == "DusekkarGet") then
+			if origInvoke then
+				local okOrig, target = pcall(origInvoke, request, ...)
+				if okOrig and target then return target end
+			end
+			local okAssist, assistTarget = pcall(getBestProtectSurvivor)
+			if okAssist and assistTarget then return assistTarget end
+			return nil
 		elseif request == "GetMousePosition" and not isProtecting() then
-			local aimPos = getClosestToMousePos()
-			if aimPos then return aimPos end
+			local okAim, aimPos = pcall(getClosestToMousePos)
+			if okAim and aimPos then return aimPos end
 		end
 	end
-	return orig(request, ...)
+	if origInvoke then
+		return origInvoke(request, ...)
+	end
 end
 
 local function hookRemote()
 	if remoteFn then return end
 	local rf = findRemoteFunction()
 	if not rf then return end
-	remoteFn = rf
-	local cur = nil
-	if typeof(getcallbackvalue) == "function" then
-		local okCb, res = pcall(getcallbackvalue, rf, "OnClientInvoke")
-		if okCb and type(res) == "function" then
-			cur = res
-		end
-	end
-	if not cur then
-		remoteFn = nil
+	local okCb, cur = pcall(function()
+		return typeof(getcallbackvalue) == "function" and getcallbackvalue(rf, "OnClientInvoke") or rf.OnClientInvoke
+	end)
+	if not (okCb and type(cur) == "function") then return end
+	if cur == invokeHandler then
+		remoteFn = rf
 		return
 	end
-	if typeof(hookfunction) == "function" then
-		hookedWithHookFn = true
-		origInvoke = hookfunction(cur, function(request, ...)
-			return handleInvoke(origInvoke, request, ...)
-		end)
-	else
-		origInvoke = cur
-		rf.OnClientInvoke = function(request, ...)
-			return handleInvoke(origInvoke, request, ...)
-		end
-	end
+	remoteFn = rf
+	origInvoke = cur
+	rf.OnClientInvoke = invokeHandler
 end
 
 local function stopRuntime()
@@ -215,7 +213,11 @@ end
 task.spawn(function()
 	while not unloaded do
 		if isValidDusekkarMatch() then
-			if not runtimeActive then startRuntime() end
+			if not runtimeActive then
+				startRuntime()
+			elseif not remoteFn then
+				hookRemote()
+			end
 		else
 			if runtimeActive then stopRuntime() end
 		end
@@ -227,7 +229,7 @@ env.__DUSEKKAR_AIM_UNLOAD = function()
 	if unloaded then return end
 	unloaded = true
 	stopRuntime()
-	if remoteFn and origInvoke and not hookedWithHookFn then
+	if remoteFn and origInvoke then
 		pcall(function() remoteFn.OnClientInvoke = origInvoke end)
 	end
 	remoteFn, origInvoke = nil, nil
