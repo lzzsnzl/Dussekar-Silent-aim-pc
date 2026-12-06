@@ -1,183 +1,235 @@
 local env = (typeof(getgenv) == "function" and getgenv()) or _G
 if type(env.__DUSEKKAR_AIM_UNLOAD) == "function" then pcall(env.__DUSEKKAR_AIM_UNLOAD) end
+
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Stats = game:GetService("Stats")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
+
 local LocalPlayer = Players.LocalPlayer
 if not LocalPlayer then return end
-local RANGE = 75
+
+local BEAM_RANGE = 75
+local PROTECT_RANGE = 95
 local MAX_MOUSE_DIST = 320
 local MIN_LEAD, MAX_LEAD = 0.03, 0.14
 local TARGET_FOLDERS = { "Killers", "Survivors" }
+local PROTECT_ANIMS = { ["92305864294317"] = true, ["81098493643721"] = true }
+
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
 rayParams.RespectCanCollide = true
 rayParams.IgnoreWater = true
+
 local runtimeActive, unloaded = false, false
 local lastFilterRef, remoteFn, origInvoke, hookedWithHookFn = nil, nil, nil, false
 local spawnProtectUntil = 0
 local animConn = nil
+local getTargetReq = LocalPlayer.Name .. "DusekkarGet"
+
 local function isValidDusekkarMatch()
-local char = LocalPlayer.Character
-if not char then return false end
-local pf = Workspace:FindFirstChild("Players")
-local survivors = pf and pf:FindFirstChild("Survivors")
-if not survivors or char.Parent ~= survivors then return false end
-local hum = char:FindFirstChildOfClass("Humanoid")
-if not (hum and hum.Health > 0) then return false end
-local map = Workspace:FindFirstChild("Map")
-local ingame = map and map:FindFirstChild("Ingame")
-if not (ingame and ingame:FindFirstChild("Map")) then return false end
-local name = char.Name:lower()
-local disp = tostring(char:GetAttribute("ActorDisplayName") or char:GetAttribute("CharacterName") or ""):lower()
-return name == "dusekkar" or disp == "dusekkar"
+	local char = LocalPlayer.Character
+	if not char then return false end
+	local pf = Workspace:FindFirstChild("Players")
+	local survivors = pf and pf:FindFirstChild("Survivors")
+	if not survivors or char.Parent ~= survivors then return false end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if not (hum and hum.Health > 0) then return false end
+	local map = Workspace:FindFirstChild("Map")
+	local ingame = map and map:FindFirstChild("Ingame")
+	if not (ingame and ingame:FindFirstChild("Map")) then return false end
+	local name = char.Name:lower()
+	local disp = tostring(char:GetAttribute("ActorDisplayName") or char:GetAttribute("CharacterName") or ""):lower()
+	return name == "dusekkar" or disp == "dusekkar"
 end
+
 local function hasLineOfSight(fromPos, toPos)
-local ref = Workspace:FindFirstChild("Players") or LocalPlayer.Character
-if ref and ref ~= lastFilterRef then
-lastFilterRef = ref
-rayParams.FilterDescendantsInstances = { ref }
+	local ref = Workspace:FindFirstChild("Players") or LocalPlayer.Character
+	if ref and ref ~= lastFilterRef then
+		lastFilterRef = ref
+		rayParams.FilterDescendantsInstances = { ref }
+	end
+	local diff = toPos - fromPos
+	if diff.Magnitude < 1 then return true end
+	return Workspace:Raycast(fromPos, diff, rayParams) == nil
 end
-local diff = toPos - fromPos
-if diff.Magnitude < 1 then return true end
-return Workspace:Raycast(fromPos, diff, rayParams) == nil
-end
+
 local function getPingSeconds()
-local ok, val = pcall(function()
-return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
-end)
-return (ok and type(val) == "number" and val > 0) and (val / 1000) or 0.08
+	local ok, val = pcall(function()
+		return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+	return (ok and type(val) == "number" and val > 0) and (val / 1000) or 0.08
 end
+
+local function getClosestTarget(folders, maxRange, maxMouseDist)
+	local char = LocalPlayer.Character
+	local myRoot = char and (char.PrimaryPart or char:FindFirstChild("HumanoidRootPart"))
+	local cam = Workspace.CurrentCamera
+	if not (myRoot and cam) then return nil, nil end
+	local pf = Workspace:FindFirstChild("Players")
+	if not pf then return nil, nil end
+	local myPos = myRoot.Position
+	local mousePos = UserInputService:GetMouseLocation()
+	local bestModel, bestRoot, bestScore = nil, nil, math.huge
+	for _, folderName in ipairs(folders) do
+		local folder = pf:FindFirstChild(folderName)
+		if folder then
+			for _, model in ipairs(folder:GetChildren()) do
+				if model:IsA("Model") and model ~= char then
+					local root = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
+					local hum = model:FindFirstChildOfClass("Humanoid")
+					if root and hum and hum.Health > 0 then
+						local dist = (root.Position - myPos).Magnitude
+						if dist <= maxRange and dist > 0.5 then
+							local screenPos, onScreen = cam:WorldToViewportPoint(root.Position)
+							if onScreen and screenPos.Z > 0 then
+								local mouseDist = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
+								if mouseDist <= maxMouseDist then
+									local vis = hasLineOfSight(myPos + Vector3.new(0, 1.5, 0), root.Position + Vector3.new(0, 1.2, 0))
+									local score = mouseDist + (vis and 0 or 200)
+									if score < bestScore then
+										bestModel, bestRoot, bestScore = model, root, score
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return bestModel, bestRoot
+end
+
 local function getClosestToMousePos()
-local char = LocalPlayer.Character
-local myRoot = char and (char.PrimaryPart or char:FindFirstChild("HumanoidRootPart"))
-local cam = Workspace.CurrentCamera
-if not (myRoot and cam) then return nil end
-local pf = Workspace:FindFirstChild("Players")
-if not pf then return nil end
-local myPos = myRoot.Position
-local mousePos = UserInputService:GetMouseLocation()
-local bestRoot, bestScore = nil, math.huge
-for _, folderName in ipairs(TARGET_FOLDERS) do
-local folder = pf:FindFirstChild(folderName)
-if folder then
-for _, model in ipairs(folder:GetChildren()) do
-if model:IsA("Model") and model ~= char then
-local root = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
-local hum = model:FindFirstChildOfClass("Humanoid")
-if root and hum and hum.Health > 0 then
-local dist = (root.Position - myPos).Magnitude
-if dist <= RANGE and dist > 0.5 then
-local screenPos, onScreen = cam:WorldToViewportPoint(root.Position)
-if onScreen and screenPos.Z > 0 then
-local mouseDist = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
-if mouseDist <= MAX_MOUSE_DIST then
-local vis = hasLineOfSight(myPos + Vector3.new(0, 1.5, 0), root.Position + Vector3.new(0, 1.2, 0))
-local score = mouseDist + (vis and 0 or 200)
-if score < bestScore then
-bestRoot, bestScore = root, score
+	local _, bestRoot = getClosestTarget(TARGET_FOLDERS, BEAM_RANGE, MAX_MOUSE_DIST)
+	if not bestRoot then return nil end
+	local lead = math.clamp(getPingSeconds() * 0.65, MIN_LEAD, MAX_LEAD)
+	local vel = bestRoot.AssemblyLinearVelocity
+	return bestRoot.Position + Vector3.new(vel.X * lead, math.clamp(vel.Y * lead * 0.35, -1.2, 1.2), vel.Z * lead)
 end
+
+local function getBestProtectSurvivor()
+	local model = getClosestTarget({ "Survivors" }, PROTECT_RANGE, MAX_MOUSE_DIST)
+	return model
 end
+
+local function isProtecting()
+	local char = LocalPlayer.Character
+	if char and char:GetAttribute("Protecting") then return true end
+	return os.clock() < spawnProtectUntil
 end
-end
-end
-end
-end
-end
-end
-if not bestRoot then return nil end
-local lead = math.clamp(getPingSeconds() * 0.65, MIN_LEAD, MAX_LEAD)
-local vel = bestRoot.AssemblyLinearVelocity
-return bestRoot.Position + Vector3.new(vel.X * lead, math.clamp(vel.Y * lead * 0.35, -1.2, 1.2), vel.Z * lead)
-end
+
 local function bindAnimator()
-if animConn then
-pcall(function() animConn:Disconnect() end)
-animConn = nil
+	if animConn then
+		pcall(function() animConn:Disconnect() end)
+		animConn = nil
+	end
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local animator = hum and (hum:FindFirstChildOfClass("Animator") or hum)
+	if not animator then return end
+	animConn = animator.AnimationPlayed:Connect(function(track)
+		if not (runtimeActive and track) then return end
+		local id = (track.Animation and track.Animation.AnimationId or ""):match("%d+")
+		if id and PROTECT_ANIMS[id] then
+			spawnProtectUntil = os.clock() + 1.5
+		end
+	end)
 end
-local char = LocalPlayer.Character
-local hum = char and char:FindFirstChildOfClass("Humanoid")
-local animator = hum and (hum:FindFirstChildOfClass("Animator") or hum)
-if not animator then return end
-animConn = animator.AnimationPlayed:Connect(function(track)
-if not (runtimeActive and track) then return end
-local n = (track.Name or ""):lower()
-local an = (track.Animation and track.Animation.Name or ""):lower()
-if n:find("protect", 1, true) or n:find("shield", 1, true) or an:find("protect", 1, true) or an:find("shield", 1, true) then
-spawnProtectUntil = os.clock() + 1.5
+
+local function findRemoteFunction()
+	local ok, rf = pcall(function()
+		local netFolder = ReplicatedStorage:WaitForChild("Modules", 5):WaitForChild("Network", 5)
+		local found = netFolder:FindFirstChild("RemoteFunction")
+		if found and found:IsA("RemoteFunction") then return found end
+		local netMod = netFolder:FindFirstChild("Network")
+		if netMod then
+			found = netMod:FindFirstChild("RemoteFunction")
+			if found and found:IsA("RemoteFunction") then return found end
+		end
+		return netFolder:WaitForChild("RemoteFunction", 5)
+	end)
+	return (ok and rf and rf:IsA("RemoteFunction")) and rf or nil
 end
-end)
+
+local function handleInvoke(orig, request, ...)
+	if not unloaded and runtimeActive then
+		if request == getTargetReq then
+			local target = orig(request, ...)
+			if target then return target end
+			return getBestProtectSurvivor()
+		elseif request == "GetMousePosition" and not isProtecting() then
+			local aimPos = getClosestToMousePos()
+			if aimPos then return aimPos end
+		end
+	end
+	return orig(request, ...)
 end
+
 local function hookRemote()
-if remoteFn then return end
-local ok, rf = pcall(function()
-return ReplicatedStorage.Modules.Network.Network:WaitForChild("RemoteFunction", 5)
-end)
-if not (ok and rf and rf:IsA("RemoteFunction")) then return end
-remoteFn = rf
-local cur = nil
-if typeof(getcallbackvalue) == "function" then
-local okCb, res = pcall(getcallbackvalue, rf, "OnClientInvoke")
-if okCb and type(res) == "function" then
-cur = res
+	if remoteFn then return end
+	local rf = findRemoteFunction()
+	if not rf then return end
+	remoteFn = rf
+	local cur = nil
+	if typeof(getcallbackvalue) == "function" then
+		local okCb, res = pcall(getcallbackvalue, rf, "OnClientInvoke")
+		if okCb and type(res) == "function" then
+			cur = res
+		end
+	end
+	if not cur then
+		remoteFn = nil
+		return
+	end
+	if typeof(hookfunction) == "function" then
+		hookedWithHookFn = true
+		origInvoke = hookfunction(cur, function(request, ...)
+			return handleInvoke(origInvoke, request, ...)
+		end)
+	else
+		origInvoke = cur
+		rf.OnClientInvoke = function(request, ...)
+			return handleInvoke(origInvoke, request, ...)
+		end
+	end
 end
-end
-if not cur then
-remoteFn = nil
-return
-end
-if typeof(hookfunction) == "function" then
-hookedWithHookFn = true
-origInvoke = hookfunction(cur, function(request, ...)
-if not unloaded and runtimeActive and request == "GetMousePosition" and os.clock() >= spawnProtectUntil then
-local aimPos = getClosestToMousePos()
-if aimPos then return aimPos end
-end
-return origInvoke(request, ...)
-end)
-else
-origInvoke = cur
-rf.OnClientInvoke = function(request, ...)
-if not unloaded and runtimeActive and request == "GetMousePosition" and os.clock() >= spawnProtectUntil then
-local aimPos = getClosestToMousePos()
-if aimPos then return aimPos end
-end
-return origInvoke(request, ...)
-end
-end
-end
+
 local function stopRuntime()
-runtimeActive = false
-if animConn then
-pcall(function() animConn:Disconnect() end)
-animConn = nil
+	runtimeActive = false
+	if animConn then
+		pcall(function() animConn:Disconnect() end)
+		animConn = nil
+	end
 end
-end
+
 local function startRuntime()
-if runtimeActive or unloaded then return end
-runtimeActive = true
-hookRemote()
-bindAnimator()
+	if runtimeActive or unloaded then return end
+	runtimeActive = true
+	hookRemote()
+	bindAnimator()
 end
+
 task.spawn(function()
-while not unloaded do
-if isValidDusekkarMatch() then
-if not runtimeActive then startRuntime() end
-else
-if runtimeActive then stopRuntime() end
-end
-task.wait(0.4)
-end
+	while not unloaded do
+		if isValidDusekkarMatch() then
+			if not runtimeActive then startRuntime() end
+		else
+			if runtimeActive then stopRuntime() end
+		end
+		task.wait(0.4)
+	end
 end)
+
 env.__DUSEKKAR_AIM_UNLOAD = function()
-if unloaded then return end
-unloaded = true
-stopRuntime()
-if remoteFn and origInvoke and not hookedWithHookFn then
-pcall(function() remoteFn.OnClientInvoke = origInvoke end)
-end
-remoteFn, origInvoke = nil, nil
-env.__DUSEKKAR_AIM_UNLOAD = nil
+	if unloaded then return end
+	unloaded = true
+	stopRuntime()
+	if remoteFn and origInvoke and not hookedWithHookFn then
+		pcall(function() remoteFn.OnClientInvoke = origInvoke end)
+	end
+	remoteFn, origInvoke = nil, nil
+	env.__DUSEKKAR_AIM_UNLOAD = nil
 end
